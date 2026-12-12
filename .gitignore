@@ -1,0 +1,14 @@
+.env
+.venv/
+venv/
+__pycache__/
+*.pyc
+data/
+*.db
+*.sqlite3
+.DS_Store
+
+# Keep confidential business price lists, KYC/compliance PDFs, and partner NDA list local by default
+knowledge/price_lists/
+knowledge/sops_and_compliance/
+knowledge/active_partners_and_ndas.md
