@@ -21,17 +21,21 @@ from core.agent import (
     chat_with_assistant,
     generate_master_report,
     generate_weekly_linkedin_posts,
+    ingest_whatsapp_update,
     review_document,
 )
 from core.config import load_config
 from core.db import (
     find_deals,
+    get_missing_fields,
+    get_sync_line_count,
     init_db,
     list_deals,
     list_emails,
     list_timeline_notes,
     log_interaction,
     save_linkedin_posts,
+    set_sync_line_count,
 )
 from core.mail_client import fetch_imap_emails
 
@@ -72,6 +76,8 @@ def _md_to_telegram_html(text: str) -> str:
     escaped = re.sub(r"^#{1,6}\s+(.+)$", r"<b>\1</b>", escaped, flags=re.MULTILINE)
     # Convert **bold** -> <b>bold</b>
     escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
+    # Convert *italic* -> <i>italic</i> (not matching leading bullets)
+    escaped = re.sub(r"(?<!\w)\*([^\*\n]+?)\*(?!\w)", r"<i>\1</i>", escaped)
     # Convert `inline code` -> <code>inline code</code>
     escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
     # Convert leading "- " or "* " bullets to clean "• "
@@ -108,17 +114,17 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = (
         f"⚡ GPU Deal-Desk Copilot Ready ({cfg.user_name} / {cfg.company_name})\n"
         f"Your Telegram User ID: {uid}\n\n"
-        "Chat with me naturally anytime, or use quick commands:\n"
-        "/report — Executive Master Deal Status Report\n"
-        "/client <name> — Pull full dossier (e.g. /client sebastian)\n"
-        "/deals — Quick list of Upstream & Downstream deals\n"
-        "/intake rental — Copy-ready GPU Rental Vetting Form\n"
-        "/intake purchase — Copy-ready GPU Purchase Vetting Form\n"
-        "/reply wa <msg> — Tactical check + copy-ready reply (wa / li / email)\n"
-        "/emails — Sync & view latest hive-hash emails\n"
-        "/posts [topic] — Generate 3 LinkedIn posts (with hive-hash link)\n"
+        "Chat with me naturally anytime (I'll answer ONLY what you ask), or use quick commands:\n"
+        "/gaps [name] — See ONLY missing info per client (e.g. /gaps sahal)\n"
+        "/log <update> — 2-sec quick update from WhatsApp/calls\n"
+        "/client <name> — Full dossier (e.g. /client sebastian)\n"
+        "/report — Compact Deal-Desk Status Report\n"
+        "/intake rental | purchase — Copy-ready Vetting Form\n"
+        "/reply wa <msg> — Tactical check + copy-ready reply\n"
+        "/emails — Latest hive-hash emails\n"
+        "/posts [topic] — 3 LinkedIn posts\n"
         "/clear — Reset chat memory\n\n"
-        "📄 Tip: Forward any .pdf or .docx NDA/Quote directly to me for an instant risk & loophole review!"
+        "📲 Tip: Forward a WhatsApp exported .txt group chat to auto-sync new updates, or forward a .pdf/.docx NDA for instant risk review!"
     )
     await _send_long(update, msg)
 
@@ -181,6 +187,52 @@ async def cmd_intake(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             "/intake rental — GPU Rental (GPUaaS) Intake Form\n"
             "/intake purchase — GPU Hardware Purchase Intake Form"
         )
+
+
+async def cmd_gaps(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """List ONLY missing info fields for one client or across all active clients."""
+    if await _reject_if_unauthorized(update):
+        return
+    query = " ".join(context.args).strip() if context.args else ""
+    deals = find_deals(query) if query else list_deals()
+    if not deals:
+        await update.message.reply_text(f"No dossier found matching '{query}'." if query else "No dossiers logged yet.")
+        return
+
+    lines: list[str] = ["🔍 **Missing Info (Gap Radar):**"]
+    for d in deals:
+        gaps = get_missing_fields(d)
+        if not gaps:
+            lines.append(f"• **{d['contact_name']}** ({d['company'] or '-'}): ✅ Complete")
+        else:
+            lines.append(f"• **{d['contact_name']}** ({d['company'] or '-'}): {', '.join(gaps)}")
+    await _send_long(update, "\n".join(lines))
+
+
+async def cmd_log(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """2-second quick update from WhatsApp/calls directly into Living Client Dossiers."""
+    if await _reject_if_unauthorized(update):
+        return
+    raw_args = (update.message.text or "").split(maxsplit=1)
+    if len(raw_args) < 2 or not raw_args[1].strip():
+        await update.message.reply_text(
+            "Usage: /log <paste WhatsApp update or quick note>\n"
+            "Example: /log Pete said Dallas 32x B300 is sold out, WA 64x still open at 20% deposit"
+        )
+        return
+
+    note_text = raw_args[1].strip()
+    await update.message.reply_text("⚡ Updating dossiers...")
+    cfg = load_config()
+    try:
+        res = await asyncio.to_thread(ingest_whatsapp_update, cfg, note_text, "Telegram /log")
+        lines = [f"✅ **Updated ({len(res['applied'])} dossier(s)):**", res["short_summary"]]
+        for item in res["applied"]:
+            if item["remaining_gaps"]:
+                lines.append(f"• Still missing for **{item['contact_name']}**: {', '.join(item['remaining_gaps'][:4])}")
+        await _send_long(update, "\n".join(lines))
+    except Exception as exc:
+        await update.message.reply_text(f"❌ Error: {exc}")
 
 
 async def cmd_deals(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -370,6 +422,28 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
 
         cfg = load_config()
+        # If it's a .txt file (WhatsApp exported group chat), run incremental WhatsApp sync!
+        if ext == ".txt":
+            all_lines = text.splitlines()
+            source_key = f"wa_export:{filename.lower()}"
+            prev_count = get_sync_line_count(source_key)
+            new_lines = all_lines[prev_count:] if prev_count < len(all_lines) else all_lines[-60:]
+            if not new_lines:
+                await update.message.reply_text("✅ Already synced — no new lines since last export.")
+                return
+            chunk_text = "\n".join(new_lines[-250:])
+            res = await asyncio.to_thread(ingest_whatsapp_update, cfg, chunk_text, f"WA Export: {filename}")
+            set_sync_line_count(source_key, len(all_lines))
+            out_lines = [
+                f"📲 **Synced {len(new_lines)} new line(s) from {filename}**",
+                res["short_summary"],
+            ]
+            for item in res["applied"]:
+                if item["remaining_gaps"]:
+                    out_lines.append(f"• Missing for **{item['contact_name']}**: {', '.join(item['remaining_gaps'][:4])}")
+            await _send_long(update, "\n".join(out_lines))
+            return
+
         caption = update.message.caption or ""
         rev = await asyncio.to_thread(review_document, cfg, filename, text, caption)
 
@@ -424,6 +498,8 @@ def main() -> None:
     print("🤖 GPU Deal-Desk Copilot Telegram Bot v2 is running (Press Ctrl+C to stop)...")
     app = Application.builder().token(cfg.telegram_bot_token).build()
     app.add_handler(CommandHandler(["start", "help"], cmd_start))
+    app.add_handler(CommandHandler("gaps", cmd_gaps))
+    app.add_handler(CommandHandler("log", cmd_log))
     app.add_handler(CommandHandler("report", cmd_report))
     app.add_handler(CommandHandler("client", cmd_client))
     app.add_handler(CommandHandler("intake", cmd_intake))

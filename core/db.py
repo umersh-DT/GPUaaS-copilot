@@ -1,4 +1,4 @@
-"""Local SQLite database for Living Client Dossiers (Upstream/Downstream), timeline logs, emails, interactions, and LinkedIn posts."""
+"""Local SQLite database for Living Client Dossiers, Gap Radar, WhatsApp sync state, emails, and LinkedIn posts."""
 from __future__ import annotations
 
 import json
@@ -25,6 +25,13 @@ NDA_STATUSES = [
     "Not Required",
 ]
 
+KYC_STATUSES = [
+    "Not Started",
+    "Sent",
+    "Completed",
+    "Not Required",
+]
+
 DEAL_STAGES = [
     "New Lead",
     "Vetting / Intake",
@@ -35,6 +42,28 @@ DEAL_STAGES = [
     "Active Supply",
     "Closed Won",
     "Closed Lost",
+]
+
+# Required vetting checklist fields for downstream buyers/brokers
+DOWNSTREAM_CHECKLIST = [
+    ("country_reg", "Company Country / Base"),
+    ("preferred_sites", "Preferred Sites (from list)"),
+    ("gpu_model", "GPU / Node Type"),
+    ("quantity", "Quantity"),
+    ("contract_term", "Contract Term"),
+    ("rfs_date", "RFS Date"),
+    ("network_req", "Network Requirement (IB / RoCEv2)"),
+    ("intended_use", "Intended Use"),
+    ("price_info", "Target Price / Budget"),
+]
+
+UPSTREAM_CHECKLIST = [
+    ("region", "Site / Region"),
+    ("gpu_model", "GPU / Node Type"),
+    ("quantity", "Available Quantity"),
+    ("price_info", "Wholesale Rate & Deposit"),
+    ("rfs_date", "RFS / Availability Date"),
+    ("network_req", "Network Fabric"),
 ]
 
 
@@ -67,6 +96,13 @@ def init_db() -> None:
                 price_info TEXT DEFAULT '',
                 region TEXT DEFAULT '',
                 timeline TEXT DEFAULT '',
+                country_reg TEXT DEFAULT '',
+                preferred_sites TEXT DEFAULT '',
+                contract_term TEXT DEFAULT '',
+                rfs_date TEXT DEFAULT '',
+                network_req TEXT DEFAULT '',
+                intended_use TEXT DEFAULT '',
+                kyc_status TEXT DEFAULT 'Not Started',
                 stage TEXT DEFAULT 'New Lead',
                 vetting_status TEXT DEFAULT 'Unvetted / New Inquiry',
                 nda_status TEXT DEFAULT 'Not Started',
@@ -85,6 +121,12 @@ def init_db() -> None:
                 note TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (deal_id) REFERENCES deals(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_state (
+                source_key TEXT PRIMARY KEY,
+                last_line_count INTEGER DEFAULT 0,
+                updated_at TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS emails (
@@ -118,13 +160,63 @@ def init_db() -> None:
             """
         )
 
-        # Safe in-place migration for existing v1 databases
-        _ensure_column(conn, "deals", "email_or_contact", "TEXT DEFAULT ''")
-        _ensure_column(conn, "deals", "vetting_status", "TEXT DEFAULT 'Unvetted / New Inquiry'")
-        _ensure_column(conn, "deals", "nda_status", "TEXT DEFAULT 'Not Started'")
-        _ensure_column(conn, "deals", "commission_pct", "TEXT DEFAULT ''")
-        _ensure_column(conn, "deals", "blockers", "TEXT DEFAULT ''")
-        _ensure_column(conn, "deals", "next_action", "TEXT DEFAULT ''")
+        # Safe in-place migration for existing databases
+        for col, col_def in [
+            ("email_or_contact", "TEXT DEFAULT ''"),
+            ("vetting_status", "TEXT DEFAULT 'Unvetted / New Inquiry'"),
+            ("nda_status", "TEXT DEFAULT 'Not Started'"),
+            ("commission_pct", "TEXT DEFAULT ''"),
+            ("blockers", "TEXT DEFAULT ''"),
+            ("next_action", "TEXT DEFAULT ''"),
+            ("country_reg", "TEXT DEFAULT ''"),
+            ("preferred_sites", "TEXT DEFAULT ''"),
+            ("contract_term", "TEXT DEFAULT ''"),
+            ("rfs_date", "TEXT DEFAULT ''"),
+            ("network_req", "TEXT DEFAULT ''"),
+            ("intended_use", "TEXT DEFAULT ''"),
+            ("kyc_status", "TEXT DEFAULT 'Not Started'"),
+        ]:
+            _ensure_column(conn, "deals", col, col_def)
+
+
+# ---------------- GAP RADAR ----------------
+
+def _is_missing(val: Any) -> bool:
+    s = str(val or "").strip().lower()
+    return s in ("", "tbd", "unknown", "none", "n/a", "-", "not provided", "pending")
+
+
+def get_missing_fields(deal: dict[str, Any]) -> list[str]:
+    """Return the exact list of missing structured fields for a client dossier."""
+    side = str(deal.get("side", "downstream")).lower()
+    checklist = UPSTREAM_CHECKLIST if side == "upstream" else DOWNSTREAM_CHECKLIST
+    missing = [label for key, label in checklist if _is_missing(deal.get(key))]
+
+    if side != "upstream":
+        if str(deal.get("nda_status", "")).strip() != "Signed":
+            missing.append(f"Mutual NCNDA ({deal.get('nda_status') or 'Not Started'})")
+        if str(deal.get("kyc_status", "")).strip() not in ("Completed", "Not Required"):
+            missing.append(f"KYC / T1-T3 ({deal.get('kyc_status') or 'Not Started'})")
+    return missing
+
+
+# ---------------- WHATSAPP SYNC STATE ----------------
+
+def get_sync_line_count(source_key: str) -> int:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT last_line_count FROM sync_state WHERE source_key = ?", (source_key,)
+        ).fetchone()
+    return int(row["last_line_count"]) if row else 0
+
+
+def set_sync_line_count(source_key: str, line_count: int) -> None:
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO sync_state (source_key, last_line_count, updated_at) VALUES (?, ?, ?)",
+            (source_key, line_count, now),
+        )
 
 
 # ---------------- DEALS / CLIENT DOSSIERS ----------------
@@ -176,9 +268,10 @@ def add_deal(data: dict[str, Any], initial_timeline_note: str = "") -> int:
             INSERT INTO deals (
                 side, contact_name, company, email_or_contact, channel, deal_type,
                 gpu_model, quantity, price_info, region, timeline,
+                country_reg, preferred_sites, contract_term, rfs_date, network_req, intended_use, kyc_status,
                 stage, vetting_status, nda_status, commission_pct, blockers, next_action,
                 summary, raw_notes, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 side,
@@ -192,6 +285,13 @@ def add_deal(data: dict[str, Any], initial_timeline_note: str = "") -> int:
                 data.get("price_info", ""),
                 data.get("region", ""),
                 data.get("timeline", ""),
+                data.get("country_reg", ""),
+                data.get("preferred_sites", ""),
+                data.get("contract_term", ""),
+                data.get("rfs_date", ""),
+                data.get("network_req", ""),
+                data.get("intended_use", ""),
+                data.get("kyc_status", "Not Started"),
                 data.get("stage", "New Lead"),
                 data.get("vetting_status") or default_vetting,
                 data.get("nda_status", "Not Started"),
@@ -217,6 +317,7 @@ def update_deal(deal_id: int, updates: dict[str, Any], timeline_note: str = "") 
     allowed = {
         "side", "contact_name", "company", "email_or_contact", "channel", "deal_type",
         "gpu_model", "quantity", "price_info", "region", "timeline",
+        "country_reg", "preferred_sites", "contract_term", "rfs_date", "network_req", "intended_use", "kyc_status",
         "stage", "vetting_status", "nda_status", "commission_pct", "blockers", "next_action",
         "summary", "raw_notes",
     }
@@ -263,11 +364,7 @@ def list_timeline_notes(deal_id: int, limit: int = 10) -> list[dict[str, Any]]:
 
 
 def upsert_client_dossier(proposal: dict[str, Any], timeline_note: str = "") -> tuple[int, bool]:
-    """
-    Match an existing client dossier by contact_name or company (case-insensitive)
-    and update non-empty fields, or create a new dossier if not found.
-    Returns (deal_id, was_created).
-    """
+    """Match an existing dossier by contact_name (or company if contact_name blank), update non-empty fields, or create."""
     contact = str(proposal.get("contact_name", "")).strip()
     company = str(proposal.get("company", "")).strip()
     existing_id: int | None = None
@@ -300,16 +397,21 @@ def format_deals_for_prompt() -> str:
         return "No active upstream or downstream client dossiers logged yet."
     lines: list[str] = []
     for d in deals:
+        missing = get_missing_fields(d)
         notes = list_timeline_notes(int(d["id"]), limit=2)
         notes_str = " | ".join(f"[{n['created_at']}] {n['note']}" for n in notes)
         lines.append(
             f"- [ID:{d['id']} | {d['side'].upper()} | Vetting: {d.get('vetting_status', 'N/A')} | "
-            f"NDA: {d.get('nda_status', 'N/A')} | Stage: {d['stage']}] "
-            f"{d['contact_name']} ({d['company'] or 'N/A'}) {d.get('email_or_contact') or ''} via {d['channel']} | "
-            f"{d['deal_type']} | GPU: {d['gpu_model']} x {d['quantity']} | "
-            f"Price: {d['price_info']} | Commission: {d.get('commission_pct') or '-'} | "
-            f"Region: {d['region']} | Timeline: {d['timeline']} | "
-            f"Blockers: {d.get('blockers') or 'None'} | Next Action: {d.get('next_action') or '-'} | "
+            f"NDA: {d.get('nda_status', 'N/A')} | KYC: {d.get('kyc_status', 'Not Started')} | Stage: {d['stage']}] "
+            f"{d['contact_name']} ({d['company'] or 'N/A'}) {d.get('email_or_contact') or ''} | "
+            f"{d['deal_type']} | Country: {d.get('country_reg') or 'MISSING'} | "
+            f"Preferred Sites: {d.get('preferred_sites') or 'MISSING'} | "
+            f"GPU: {d['gpu_model'] or 'MISSING'} x {d['quantity'] or 'MISSING'} | "
+            f"Term: {d.get('contract_term') or 'MISSING'} | RFS: {d.get('rfs_date') or 'MISSING'} | "
+            f"Network: {d.get('network_req') or 'MISSING'} | Use: {d.get('intended_use') or 'MISSING'} | "
+            f"Price: {d['price_info'] or 'MISSING'} | Comm: {d.get('commission_pct') or '-'} | "
+            f"Blockers: {d.get('blockers') or 'None'} | Next: {d.get('next_action') or '-'} | "
+            f"MISSING GAPS: {', '.join(missing) if missing else 'None'} | "
             f"Summary: {d['summary']}"
             + (f" | Recent Log: {notes_str}" if notes_str else "")
         )

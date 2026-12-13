@@ -15,6 +15,7 @@ from core.agent import (
     chat_with_assistant,
     generate_master_report,
     generate_weekly_linkedin_posts,
+    ingest_whatsapp_update,
     refine_reply,
     review_document,
 )
@@ -28,12 +29,15 @@ from core.db import (
     clear_demo_emails,
     delete_deal,
     delete_linkedin_post,
+    get_missing_fields,
+    get_sync_line_count,
     init_db,
     list_deals,
     list_emails,
     list_linkedin_posts,
     list_timeline_notes,
     log_interaction,
+    set_sync_line_count,
     update_deal,
     upsert_client_dossier,
 )
@@ -74,7 +78,7 @@ def _extract_uploaded_doc_text(filename: str, raw_bytes: bytes) -> str:
 
 
 def render_analysis_result(state_key: str, channel: str, original_message: str) -> None:
-    """Render Deal-Desk analysis: Tactical Action, Vetting Gate, Margin Math, Risk Radar, Copy-Ready Reply, Dossier Update."""
+    """Clean, uncluttered Deal-Desk output: Action Banner + Copy-Ready Reply upfront; secondary intel collapsed."""
     result = st.session_state.get(state_key)
     if not result:
         return
@@ -85,76 +89,103 @@ def render_analysis_result(state_key: str, channel: str, original_message: str) 
     action = str(result.get("tactical_action", "REPLY_NOW")).upper()
     reason = result.get("tactical_reason", "")
     if action == "VETTING_GATE":
-        st.error(f"🚫 **VETTING GATE — DO NOT INTRODUCE TO UPSTREAM YET**\n\n{reason}")
+        st.error(f"🚫 **VETTING GATE — DO NOT INTRODUCE TO UPSTREAM YET** · {reason}")
     elif action == "WAIT_CHECK_UPSTREAM":
-        st.warning(f"⏸️ **WAIT — CHECK WITH UPSTREAM FIRST**\n\n{reason}")
+        st.warning(f"⏸️ **WAIT — CHECK UPSTREAM FIRST** · {reason}")
     elif action == "NDA_RISK_GATE":
-        st.warning(f"⚠️ **NDA / KYC RISK GATE FIRST**\n\n{reason}")
+        st.warning(f"⚠️ **NDA / KYC GATE FIRST** · {reason}")
     else:
-        st.success(f"✅ **REPLY NOW**\n\n{reason}")
+        st.success(f"✅ **REPLY NOW** · {reason}")
 
-    # 2. Key Metrics Row
+    # Compact status line instead of bulky metric cards
     side = str(result.get("side", "other")).lower()
-    badge = "🔵 UPSTREAM" if side == "upstream" else "🟢 DOWNSTREAM" if side == "downstream" else "⚪ OTHER"
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Client Side", badge)
-    c2.metric("Vetting Status", result.get("vetting_status", "Unvetted / New Inquiry"))
-    c3.metric("NDA Status", result.get("nda_status", "Not Started"))
-    c4.metric("Stage", result.get("suggested_stage", "New Lead"))
+    st.caption(
+        f"**Side:** {side.upper()}  ·  **Vetting:** {result.get('vetting_status', '-')}  ·  "
+        f"**NDA:** {result.get('nda_status', '-')}  ·  **Stage:** {result.get('suggested_stage', '-')}"
+    )
 
-    # Missing vetting fields callout
     missing = result.get("missing_vetting_fields") or []
     if missing:
-        st.markdown("**Missing Vetting Fields:** " + " • ".join(f"`{m}`" for m in missing))
+        st.caption("**Missing Info:** " + ", ".join(missing))
 
-    st.markdown(f"**Summary:** {result.get('summary', '')}")
-
-    # Internal Deal-Desk Intelligence (Commercial Math + Risk Radar + SOP + Match)
-    ic1, ic2 = st.columns(2)
-    with ic1:
-        if result.get("commercial_math"):
-            st.info(f"**💰 Commercial & Margin Math (Internal):**\n\n{result['commercial_math']}")
-        if result.get("sop_guidance"):
-            st.info(f"**📋 SOP / Vetting Next Step:**\n\n{result['sop_guidance']}")
-    with ic2:
-        if result.get("risk_radar"):
-            st.warning(f"**🛡️ Risk Radar (Internal):**\n\n{result['risk_radar']}")
-        if result.get("matching_context"):
-            st.success(f"**🔗 Upstream ↔ Downstream Match (Internal):**\n\n{result['matching_context']}")
-
-    # Optional Upstream Check Message (when WAIT_CHECK_UPSTREAM)
+    # Optional Upstream Check Message (only if WAIT_CHECK_UPSTREAM)
     upstream_draft = (result.get("upstream_check_draft") or "").strip()
     if upstream_draft:
-        st.markdown("### 🔵 Step 1: Message to Send Upstream (Pete / Muji) First")
+        st.markdown("**🔵 Send Upstream (Pete / Muji) First:**")
         st.code(upstream_draft, language=None)
 
-    # Bite-sized WhatsApp messages (if available)
+    # Bite-sized WhatsApp messages OR full copy-ready reply
     bite_sized = [m.strip() for m in (result.get("bite_sized_messages") or []) if str(m).strip()]
-    if channel.lower() == "whatsapp" and len(bite_sized) > 1:
-        st.markdown("### 💬 Bite-Sized WhatsApp Messages (Copy & Send One-by-One)")
-        for idx, msg in enumerate(bite_sized, start=1):
-            st.caption(f"Message {idx} of {len(bite_sized)}:")
-            st.code(msg, language=None)
-
-    # Full Copy-Ready Reply
-    st.markdown("### ✉️ Copy-Ready Humanized Reply")
-    st.caption("Click the copy icon in the top-right corner of the box below:")
     draft_text = result.get("draft_reply", "")
-    st.code(draft_text, language=None)
+    if channel.lower() == "whatsapp" and len(bite_sized) > 1:
+        st.markdown("**💬 Copy-Ready WhatsApp Messages:**")
+        for idx, msg in enumerate(bite_sized, start=1):
+            st.caption(f"Msg {idx}/{len(bite_sized)}")
+            st.code(msg, language=None)
+    else:
+        st.markdown("**✉️ Copy-Ready Reply:**")
+        st.code(draft_text, language=None)
 
-    # Quick refine box
-    col_ref1, col_ref2 = st.columns([4, 1])
-    with col_ref1:
-        feedback = st.text_input(
-            "Want to tweak this reply?",
-            placeholder='e.g. "Make it shorter", "Add 5% commission", "Send the Rental Intake Form instead"',
-            key=f"feedback_{state_key}",
-            label_visibility="collapsed",
-        )
-    with col_ref2:
-        if st.button("Refine Draft", key=f"btn_refine_{state_key}", use_container_width=True):
-            if feedback.strip():
-                with st.spinner("Refining draft..."):
+    # Primary action button + Secondary details tucked cleanly into collapsed expander
+    ac1, ac2 = st.columns([1.8, 3.2])
+    note_preview = result.get("dossier_update_note") or result.get("summary") or ""
+    with ac1:
+        if st.button("💾 Approve & Update Dossier", key=f"btn_save_deal_{state_key}", use_container_width=True):
+            deal_side = side if side in ("upstream", "downstream") else "downstream"
+            proposal = {
+                "side": deal_side,
+                "contact_name": result.get("contact_name") or "Unknown Contact",
+                "company": result.get("company") or "",
+                "email_or_contact": result.get("email_or_contact") or "",
+                "channel": channel.lower(),
+                "deal_type": result.get("deal_type") or "GPUaaS",
+                "gpu_model": result.get("gpu_model") or "",
+                "quantity": result.get("quantity") or "",
+                "price_info": result.get("price_info") or "",
+                "commission_pct": result.get("commission_pct") or "",
+                "region": result.get("region") or "",
+                "timeline": result.get("timeline") or "",
+                "country_reg": result.get("country_reg") or "",
+                "preferred_sites": result.get("preferred_sites") or "",
+                "contract_term": result.get("contract_term") or "",
+                "rfs_date": result.get("rfs_date") or "",
+                "network_req": result.get("network_req") or "",
+                "intended_use": result.get("intended_use") or "",
+                "kyc_status": result.get("kyc_status") or "",
+                "stage": result.get("suggested_stage") or "New Lead",
+                "vetting_status": result.get("vetting_status") or ("Upstream Partner" if deal_side == "upstream" else "Unvetted / New Inquiry"),
+                "nda_status": result.get("nda_status") or "Not Started",
+                "blockers": result.get("blockers") or "",
+                "next_action": result.get("next_action") or "",
+                "summary": result.get("summary") or "",
+                "raw_notes": original_message[:1000],
+            }
+            deal_id, created = upsert_client_dossier(proposal, timeline_note=f"[{channel.upper()}] {note_preview}")
+            verb = "Created" if created else "Updated"
+            st.toast(f"{verb} Dossier #{deal_id} ({proposal['contact_name']})!")
+
+    with st.expander("🔍 Details, Margin Math, Risk Radar & Refine"):
+        st.markdown(f"**Summary:** {result.get('summary', '')}")
+        if result.get("commercial_math"):
+            st.markdown(f"**💰 Margin Math:** {result['commercial_math']}")
+        if result.get("risk_radar"):
+            st.markdown(f"**🛡️ Risk Radar:** {result['risk_radar']}")
+        if result.get("sop_guidance"):
+            st.markdown(f"**📋 SOP Next Step:** {result['sop_guidance']}")
+        if result.get("matching_context"):
+            st.markdown(f"**🔗 Upstream/Downstream Match:** {result['matching_context']}")
+
+        col_ref1, col_ref2 = st.columns([4, 1])
+        with col_ref1:
+            feedback = st.text_input(
+                "Tweak draft:",
+                placeholder='e.g. "Make it shorter" or "Add 5% commission"',
+                key=f"feedback_{state_key}",
+                label_visibility="collapsed",
+            )
+        with col_ref2:
+            if st.button("Refine", key=f"btn_refine_{state_key}", use_container_width=True) and feedback.strip():
+                with st.spinner("Refining..."):
                     try:
                         updated = refine_reply(
                             config=config,
@@ -169,35 +200,6 @@ def render_analysis_result(state_key: str, channel: str, original_message: str) 
                         st.rerun()
                     except Exception as exc:
                         st.error(str(exc))
-
-    # 1-Click Approve & Update Living Client Dossier
-    note_preview = result.get("dossier_update_note") or result.get("summary") or ""
-    if st.button("💾 Approve & Update Client Dossier", key=f"btn_save_deal_{state_key}", type="secondary"):
-        deal_side = side if side in ("upstream", "downstream") else "downstream"
-        proposal = {
-            "side": deal_side,
-            "contact_name": result.get("contact_name") or "Unknown Contact",
-            "company": result.get("company") or "",
-            "email_or_contact": result.get("email_or_contact") or "",
-            "channel": channel.lower(),
-            "deal_type": result.get("deal_type") or "GPUaaS",
-            "gpu_model": result.get("gpu_model") or "",
-            "quantity": result.get("quantity") or "",
-            "price_info": result.get("price_info") or "",
-            "commission_pct": result.get("commission_pct") or "",
-            "region": result.get("region") or "",
-            "timeline": result.get("timeline") or "",
-            "stage": result.get("suggested_stage") or "New Lead",
-            "vetting_status": result.get("vetting_status") or ("Upstream Partner" if deal_side == "upstream" else "Unvetted / New Inquiry"),
-            "nda_status": result.get("nda_status") or "Not Started",
-            "blockers": result.get("blockers") or "",
-            "next_action": result.get("next_action") or "",
-            "summary": result.get("summary") or "",
-            "raw_notes": original_message[:1000],
-        }
-        deal_id, created = upsert_client_dossier(proposal, timeline_note=f"[{channel.upper()}] {note_preview}")
-        verb = "Created new" if created else "Updated existing"
-        st.toast(f"{verb} Client Dossier #{deal_id} ({proposal['contact_name']})!")
 
 
 # ================= SIDEBAR =================
@@ -453,6 +455,43 @@ with tab3:
             except Exception as exc:
                 st.error(str(exc))
 
+    # Quick WhatsApp Sync (.txt export or quick note)
+    with st.expander("📲 Sync WhatsApp Group Chat (.txt) or Quick Update"):
+        wc1, wc2 = st.columns(2)
+        with wc1:
+            quick_log = st.text_area(
+                "Quick Update (paste WhatsApp snippet or note):",
+                height=90,
+                placeholder='e.g. "Pete said Dallas 32x B300 sold out; Sahal confirmed 3-yr colo term"',
+            )
+            if st.button("⚡ Apply Quick Update", use_container_width=True) and quick_log.strip():
+                with st.spinner("Updating dossiers..."):
+                    try:
+                        res = ingest_whatsapp_update(config, quick_log.strip(), "Dashboard Quick Log")
+                        st.success(f"Updated {len(res['applied'])} dossier(s)!")
+                        st.markdown(res["short_summary"])
+                    except Exception as exc:
+                        st.error(str(exc))
+        with wc2:
+            wa_txt = st.file_uploader("Upload WhatsApp Exported Chat (.txt)", type=["txt"], key="wa_export_upload")
+            if wa_txt is not None and st.button("📲 Sync New Messages Only", use_container_width=True):
+                with st.spinner("Scanning new WhatsApp messages..."):
+                    try:
+                        text = wa_txt.getvalue().decode("utf-8", errors="replace")
+                        all_lines = text.splitlines()
+                        skey = f"wa_export:{wa_txt.name.lower()}"
+                        prev = get_sync_line_count(skey)
+                        new_lines = all_lines[prev:] if prev < len(all_lines) else all_lines[-60:]
+                        if not new_lines:
+                            st.info("Already synced — no new lines since last upload.")
+                        else:
+                            res = ingest_whatsapp_update(config, "\n".join(new_lines[-250:]), f"WA Export: {wa_txt.name}")
+                            set_sync_line_count(skey, len(all_lines))
+                            st.success(f"Synced {len(new_lines)} new line(s), updated {len(res['applied'])} dossier(s)!")
+                            st.markdown(res["short_summary"])
+                    except Exception as exc:
+                        st.error(str(exc))
+
     # Add Client Dossier Manually
     with st.expander("➕ Log New Client / Partner Dossier"):
         with st.form("add_deal_form"):
@@ -535,51 +574,56 @@ with tab3:
                     f"**{d['contact_name']}** ({d['company'] or 'No Company'}) "
                     f"— `{d['deal_type']}` via `{d['channel']}`"
                 )
+                gaps = get_missing_fields(d)
                 st.caption(
-                    f"{vet_icon} **Vetting:** {vet}  |  **NDA:** {nda}  |  **Comm:** {d.get('commission_pct') or '-'}"
+                    f"{vet_icon} **{vet}**  ·  NDA: **{nda}**  ·  "
+                    + (f"⚠️ Missing: **{len(gaps)}**" if gaps else "✅ Complete")
                 )
-                st.caption(
-                    f"GPU: **{d['gpu_model'] or '-'}** | Qty: **{d['quantity'] or '-'}** | "
-                    f"Price: **{d['price_info'] or '-'}** | Region: **{d['region'] or '-'}**"
-                )
-                if d.get("blockers"):
-                    st.markdown(f"**⚠️ Blocker:** {d['blockers']}")
+                st.caption(f"{d['gpu_model'] or '-'} | {d['price_info'] or '-'}")
                 if d.get("next_action"):
-                    st.markdown(f"**➡️ Next:** {d['next_action']}")
-                if d["summary"]:
-                    st.caption(d["summary"])
+                    st.caption(f"➡️ {d['next_action']}")
 
-                # Inline Status Updaters
-                sc1, sc2, sc3, sc4 = st.columns([2.2, 1.5, 1, 0.6])
-                v_idx = VETTING_STATUSES.index(vet) if vet in VETTING_STATUSES else 0
-                new_vet = sc1.selectbox(
-                    "Vetting", VETTING_STATUSES, index=v_idx, key=f"vet_{d['id']}", label_visibility="collapsed"
-                )
-                n_idx = NDA_STATUSES.index(nda) if nda in NDA_STATUSES else 0
-                new_nda = sc2.selectbox(
-                    "NDA", NDA_STATUSES, index=n_idx, key=f"nda_{d['id']}", label_visibility="collapsed"
-                )
-                if sc3.button("Save", key=f"upd_{d['id']}", use_container_width=True):
-                    update_deal(
-                        d["id"],
-                        {"vetting_status": new_vet, "nda_status": new_nda},
-                        timeline_note=f"Updated status -> Vetting: {new_vet} | NDA: {new_nda}",
+                # Collapsed details, Gaps, Status Updaters & Timeline (decluttered!)
+                with st.expander("📋 Details, Missing Gaps & Edit"):
+                    if gaps:
+                        st.warning("**Missing Info:** " + ", ".join(gaps))
+                    st.caption(
+                        f"Qty: {d['quantity'] or '-'} | Term: {d.get('contract_term') or '-'} | "
+                        f"RFS: {d.get('rfs_date') or '-'} | Network: {d.get('network_req') or 'MISSING'}"
                     )
-                    st.toast("Dossier updated!")
-                    st.rerun()
-                if sc4.button("🗑️", key=f"del_{d['id']}", use_container_width=True):
-                    delete_deal(d["id"])
-                    st.rerun()
+                    if d.get("blockers"):
+                        st.caption(f"⚠️ Blocker: {d['blockers']}")
+                    if d["summary"]:
+                        st.caption(d["summary"])
 
-                # Per-client timeline log
-                with st.expander("🕒 Timeline & Quick Note"):
-                    notes = list_timeline_notes(int(d["id"]), limit=6)
+                    sc1, sc2, sc3, sc4 = st.columns([2.2, 1.5, 1, 0.6])
+                    v_idx = VETTING_STATUSES.index(vet) if vet in VETTING_STATUSES else 0
+                    new_vet = sc1.selectbox(
+                        "Vetting", VETTING_STATUSES, index=v_idx, key=f"vet_{d['id']}", label_visibility="collapsed"
+                    )
+                    n_idx = NDA_STATUSES.index(nda) if nda in NDA_STATUSES else 0
+                    new_nda = sc2.selectbox(
+                        "NDA", NDA_STATUSES, index=n_idx, key=f"nda_{d['id']}", label_visibility="collapsed"
+                    )
+                    if sc3.button("Save", key=f"upd_{d['id']}", use_container_width=True):
+                        update_deal(
+                            d["id"],
+                            {"vetting_status": new_vet, "nda_status": new_nda},
+                            timeline_note=f"Updated status -> Vetting: {new_vet} | NDA: {new_nda}",
+                        )
+                        st.toast("Dossier updated!")
+                        st.rerun()
+                    if sc4.button("🗑️", key=f"del_{d['id']}", use_container_width=True):
+                        delete_deal(d["id"])
+                        st.rerun()
+
+                    notes = list_timeline_notes(int(d["id"]), limit=5)
                     for n in notes:
                         st.caption(f"• `{n['created_at']}` — {n['note']}")
                     tc1, tc2 = st.columns([4, 1])
                     new_note = tc1.text_input(
                         "Add note",
-                        placeholder="Log an update, quote, or blocker...",
+                        placeholder="Log quick note...",
                         key=f"note_in_{d['id']}",
                         label_visibility="collapsed",
                     )

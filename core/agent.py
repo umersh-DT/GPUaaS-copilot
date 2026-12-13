@@ -7,7 +7,13 @@ from google import genai
 from google.genai import types
 
 from core.config import AppConfig
-from core.db import format_deals_for_prompt, list_emails, list_recent_interactions
+from core.db import (
+    format_deals_for_prompt,
+    get_missing_fields,
+    list_emails,
+    list_recent_interactions,
+    upsert_client_dossier,
+)
 from core.knowledge import load_all_knowledge
 
 RENTAL_INTAKE_FORM = """Hi, thanks for your interest in GPU rental. To check availability at the shortlisted sites, please fill in the details below and send them back.
@@ -134,6 +140,13 @@ Return ONLY valid JSON matching this exact schema:
   "commission_pct": "string",
   "region": "string",
   "timeline": "string",
+  "country_reg": "string",
+  "preferred_sites": "string",
+  "contract_term": "string",
+  "rfs_date": "string",
+  "network_req": "string",
+  "intended_use": "string",
+  "kyc_status": "Not Started" | "Sent" | "Completed" | "Not Required",
   "suggested_stage": "New Lead" | "Vetting / Intake" | "Qualifying" | "NDA / KYC Pending" | "Quoted" | "Negotiating" | "Active Supply" | "Closed Won" | "Closed Lost",
   "blockers": "string",
   "next_action": "string",
@@ -238,16 +251,18 @@ def generate_master_report(config: AppConfig) -> str:
         for i in interactions
     ) or "No recent logged interactions."
 
-    system_prompt = f"""You are {config.user_name}'s GPUaaS Deal-Desk Partner at {config.company_name} / Idealogix Technologies DMCC.
-Produce a sharp, scannable **Executive Deal-Desk Status Report** covering every active partner and deal.
+    system_prompt = f"""You are {config.user_name}'s GPUaaS Deal-Desk Partner at {config.company_name}.
+Produce a **short, scannable, mobile-first** Deal-Desk Status Report.
 
-Structure it cleanly with:
-1. **🔵 Upstream Supply Snapshot** (Pete/EdgeVana, Muji — live offers, deposits, margins)
-2. **🟢 Cleared / Active Downstream Deals** (Client, Mandate, Price/Commission, NDA & Vetting Status, Blockers, Next Action)
-3. **🟡 Vetting / Intake & NDA Pipeline** (Who is still Unvetted / Partially Vetted / Waiting on NCNDA or KYC — clearly mark DO NOT INTRODUCE TO UPSTREAM yet)
-4. **🎯 Top 3 Priority Moves Right Now** (Actionable, ordered by revenue impact)
-
-Be factual—never invent prices or deals not present in the dossiers/knowledge base. Keep formatting clean and readable on both desktop and Telegram mobile."""
+STRICT FORMATTING RULES:
+- **NEVER use Markdown tables (`| col | col |`).** They break on mobile!
+- Keep every client to **2 short lines max** (Status + Next Move + Missing Gaps).
+- Structure cleanly into 4 compact sections:
+  1. **🔵 Upstream Supply** (1 line per live offer)
+  2. **🟢 Cleared Active Deals** (Client — Mandate | Next Move | Missing Gaps)
+  3. **🟡 Vetting / NDA Pipeline (DO NOT INTRO TO UPSTREAM)** (Client — Blocker | Missing Gaps)
+  4. **🎯 Top 3 Moves Today** (1 crisp line each)
+- Zero fluff, zero filler intros, never invent data."""
 
     prompt = f"""=== LIVING CLIENT DOSSIERS ===
 {deals_context}
@@ -438,17 +453,14 @@ def chat_with_assistant(
             f"{m['role'].upper()}: {m['content']}" for m in chat_history[-8:]
         )
 
-    system_prompt = f"""You are {config.user_name}'s private GPUaaS & GPU Hardware Deal-Desk Copilot ({config.company_name} / Idealogix Technologies DMCC), accessible via Web Dashboard and Telegram.
-You have full access to:
-1. {config.user_name}'s Deal-Desk Playbook (including strict Vetting Gate & verbatim Rental/Purchase Intake Forms), Excel Price Lists, KYC & T1-T3 Compliance PDFs
-2. Living Client Dossiers (Upstream & Downstream, Vetting Status, NDA Status, Commission %, Blockers, Next Action, Timeline)
-3. Recent synced `umer@hive-hash.com` webmail emails
+    system_prompt = f"""You are {config.user_name}'s private GPUaaS & GPU Hardware Deal-Desk Copilot ({config.company_name} / Idealogix Technologies DMCC).
 
-How to respond:
-- Be concise, sharp, and easy to read on a phone screen.
-- **Strategy first:** If a broker/buyer hasn't passed vetting yet, immediately remind {config.user_name} NOT to introduce them to upstream and give the exact Rental or Purchase Intake Form. If we should check with Pete/upstream first before replying, say so clearly.
-- If asked about deal status, upstream quotes, Excel pricing, commission math, or NDA status: answer directly from the data below. Never invent numbers.
-- If asked to write a client message: keep it ultra-natural, human, zero AI clichés, and clearly separated for easy copying."""
+STRICT SNIPER-CONCISE RULES:
+1. **Answer ONLY what {config.user_name} asked — nothing extra.** Keep normal answers to **1–4 short lines max**. No filler intros, no repeating unasked deal details.
+2. **Missing Info Honesty:** Check the Living Client Dossiers carefully (every dossier explicitly lists `MISSING` fields and `MISSING GAPS`). If {config.user_name} asks for a specific detail (e.g., network requirement, RFS date, term, price) and it is `MISSING` or not in the data, reply directly: **"Not provided yet (missing from <Client>'s dossier)."**
+3. **NEVER use Markdown tables (`| ... |`).** Use short plain bullets only.
+4. **Strategy & Vetting Gate:** Only mention a Vetting Gate / Upstream Check warning when relevant to what {config.user_name} asked.
+5. **Drafting replies:** If asked to write a client message, keep it ultra-natural, human, zero AI clichés."""
 
     prompt = f"""=== KNOWLEDGE BASE ===
 {knowledge}
@@ -475,3 +487,97 @@ How to respond:
         ),
     )
     return (response.text or "").strip()
+
+
+def ingest_whatsapp_update(
+    config: AppConfig,
+    raw_text: str,
+    source_label: str = "WhatsApp Update",
+) -> dict[str, Any]:
+    """
+    Parse a quick /log note or a WhatsApp exported group chat (.txt),
+    extract concrete client/deal updates, apply them to Living Client Dossiers in SQLite,
+    and return a crisp summary of what changed + remaining missing info gaps.
+    """
+    client = _get_client(config)
+    deals_context = format_deals_for_prompt()
+
+    system_prompt = f"""You are {config.user_name}'s GPUaaS Deal-Desk data extractor.
+Read the incoming WhatsApp group chat / quick update and extract ONLY concrete, factual deal updates (new prices, availability changes, specs like GPU qty/term/RFS/network/sites/intended use, NDA/KYC progress, blockers, next actions, or brand-new leads).
+
+Match existing client names cleanly when they refer to someone already in the dossiers (e.g., "Pete", "Muji", "Sebastian Zabala", "Chris Glatfelter", "Sahal Elmi", "Matthew", "Roy").
+Leave any unchanged or unmentioned field as an empty string "".
+
+Return ONLY valid JSON:
+{{
+  "updates": [
+    {{
+      "contact_name": "Exact name to match or create",
+      "company": "",
+      "side": "upstream" | "downstream",
+      "gpu_model": "",
+      "quantity": "",
+      "price_info": "",
+      "commission_pct": "",
+      "region": "",
+      "preferred_sites": "",
+      "contract_term": "",
+      "rfs_date": "",
+      "network_req": "",
+      "intended_use": "",
+      "country_reg": "",
+      "nda_status": "",
+      "kyc_status": "",
+      "vetting_status": "",
+      "stage": "",
+      "blockers": "",
+      "next_action": "",
+      "timeline_note": "1 crisp sentence summarizing the new update"
+    }}
+  ],
+  "short_summary": "2-4 ultra-concise bullet lines summarizing what changed (or 'No actionable deal updates found.')"
+}}
+"""
+
+    prompt = f"""=== EXISTING CLIENT DOSSIERS ===
+{deals_context}
+
+=== NEW WHATSAPP / LOG INPUT ({source_label}) ===
+{raw_text[:45000]}
+"""
+
+    response = client.models.generate_content(
+        model=config.gemini_model,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            temperature=0.2,
+            response_mime_type="application/json",
+        ),
+    )
+
+    parsed = json.loads(_strip_json_fences(response.text or "{}"))
+    applied: list[dict[str, Any]] = []
+    for u in parsed.get("updates") or []:
+        name = str(u.get("contact_name", "")).strip()
+        if not name:
+            continue
+        note = str(u.get("timeline_note") or "").strip() or f"Updated from {source_label}"
+        proposal = {k: v for k, v in u.items() if k != "timeline_note" and isinstance(v, str) and v.strip()}
+        deal_id, created = upsert_client_dossier(proposal, timeline_note=f"[{source_label}] {note}")
+        # Compute remaining gaps right after update
+        from core.db import get_deal
+        updated_deal = get_deal(deal_id)
+        gaps = get_missing_fields(updated_deal) if updated_deal else []
+        applied.append({
+            "deal_id": deal_id,
+            "contact_name": name,
+            "created": created,
+            "note": note,
+            "remaining_gaps": gaps,
+        })
+
+    return {
+        "applied": applied,
+        "short_summary": str(parsed.get("short_summary") or "").strip(),
+    }
