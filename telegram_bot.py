@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import io
 import logging
+import re
 from datetime import datetime
 from pathlib import Path
 from docx import Document
 from pypdf import PdfReader
 from telegram import Update
+from telegram.constants import ParseMode
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from core.agent import (
@@ -60,12 +63,41 @@ async def _reject_if_unauthorized(update: Update) -> bool:
     return False
 
 
-async def _send_long(update: Update, text: str) -> None:
+def _md_to_telegram_html(text: str) -> str:
+    """Convert common Markdown (**bold**, `code`, ### headers, - bullets) into clean Telegram HTML."""
+    escaped = html.escape(text)
+    # Remove markdown horizontal rules
+    escaped = re.sub(r"^\s*---+\s*$", "", escaped, flags=re.MULTILINE)
+    # Convert ### Heading -> bold line
+    escaped = re.sub(r"^#{1,6}\s+(.+)$", r"<b>\1</b>", escaped, flags=re.MULTILINE)
+    # Convert **bold** -> <b>bold</b>
+    escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
+    # Convert `inline code` -> <code>inline code</code>
+    escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
+    # Convert leading "- " or "* " bullets to clean "• "
+    escaped = re.sub(r"^(\s*)[-*]\s+", r"\1• ", escaped, flags=re.MULTILINE)
+    # Collapse excessive blank lines
+    escaped = re.sub(r"\n{3,}", "\n\n", escaped)
+    return escaped.strip()
+
+
+async def _send_long(update: Update, text: str, raw: bool = False) -> None:
+    """Send clean formatted Telegram HTML (or raw plain text for copy-ready drafts)."""
     if not update.message or not text:
         return
-    chunk_size = 3900
+    chunk_size = 3800
     for i in range(0, len(text), chunk_size):
-        await update.message.reply_text(text[i : i + chunk_size])
+        chunk = text[i : i + chunk_size]
+        if raw:
+            await update.message.reply_text(chunk)
+            continue
+        formatted = _md_to_telegram_html(chunk)
+        try:
+            await update.message.reply_text(formatted, parse_mode=ParseMode.HTML)
+        except Exception:
+            # Safe fallback: strip raw markdown markers if HTML parsing ever fails
+            clean_plain = chunk.replace("**", "").replace("`", "")
+            await update.message.reply_text(clean_plain)
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -140,9 +172,9 @@ async def cmd_intake(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     kind = (context.args[0].lower() if context.args else "").strip()
     if kind in ("rental", "gpuaas", "rent"):
-        await _send_long(update, RENTAL_INTAKE_FORM)
+        await _send_long(update, RENTAL_INTAKE_FORM, raw=True)
     elif kind in ("purchase", "hardware", "buy", "hw"):
-        await _send_long(update, PURCHASE_INTAKE_FORM)
+        await _send_long(update, PURCHASE_INTAKE_FORM, raw=True)
     else:
         await update.message.reply_text(
             "Choose which standard vetting intake form to copy:\n"
@@ -259,16 +291,16 @@ async def cmd_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
         if (res.get("upstream_check_draft") or "").strip():
             await update.message.reply_text("🔵 Message to send Upstream (Pete/Muji) FIRST:")
-            await _send_long(update, res["upstream_check_draft"])
+            await _send_long(update, res["upstream_check_draft"], raw=True)
 
         bite_sized = [m.strip() for m in (res.get("bite_sized_messages") or []) if str(m).strip()]
         if channel == "whatsapp" and len(bite_sized) > 1:
             await update.message.reply_text("👇 Copy-ready bite-sized WhatsApp messages:")
             for msg in bite_sized:
-                await _send_long(update, msg)
+                await _send_long(update, msg, raw=True)
         else:
             await update.message.reply_text("👇 Copy-ready reply:")
-            await _send_long(update, res.get("draft_reply", "(No draft generated)"))
+            await _send_long(update, res.get("draft_reply", "(No draft generated)"), raw=True)
     except Exception as exc:
         await update.message.reply_text(f"❌ Error: {exc}")
 
@@ -285,8 +317,8 @@ async def cmd_posts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         save_linkedin_posts(week_label, posts)
         await update.message.reply_text(f"✅ Generated {len(posts)} posts (each sent separately for easy copy):")
         for idx, p in enumerate(posts, start=1):
-            await _send_long(update, f"--- Post {idx}: {p['angle']} ---")
-            await _send_long(update, p["content"])
+            await _send_long(update, f"**Post {idx}: {p['angle']}**")
+            await _send_long(update, p["content"], raw=True)
     except Exception as exc:
         await update.message.reply_text(f"❌ Error: {exc}")
 
@@ -356,7 +388,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         await _send_long(update, summary_msg)
         if rev.get("reply_draft"):
-            await _send_long(update, rev["reply_draft"])
+            await _send_long(update, rev["reply_draft"], raw=True)
     except Exception as exc:
         await update.message.reply_text(f"❌ Error reviewing document: {exc}")
 
