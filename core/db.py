@@ -90,6 +90,7 @@ def init_db() -> None:
                 company TEXT DEFAULT '',
                 email_or_contact TEXT DEFAULT '',
                 channel TEXT DEFAULT 'email',
+                owner TEXT DEFAULT 'Umer',
                 deal_type TEXT DEFAULT 'GPUaaS',
                 gpu_model TEXT DEFAULT '',
                 quantity TEXT DEFAULT '',
@@ -164,6 +165,7 @@ def init_db() -> None:
         # Safe in-place migration for existing databases
         for col, col_def in [
             ("email_or_contact", "TEXT DEFAULT ''"),
+            ("owner", "TEXT DEFAULT 'Umer'"),
             ("vetting_status", "TEXT DEFAULT 'Unvetted / New Inquiry'"),
             ("nda_status", "TEXT DEFAULT 'Not Started'"),
             ("commission_pct", "TEXT DEFAULT ''"),
@@ -268,12 +270,12 @@ def add_deal(data: dict[str, Any], initial_timeline_note: str = "") -> int:
         cur = conn.execute(
             """
             INSERT INTO deals (
-                side, contact_name, company, email_or_contact, channel, deal_type,
+                side, contact_name, company, email_or_contact, channel, owner, deal_type,
                 gpu_model, quantity, price_info, region, timeline,
                 country_reg, preferred_sites, contract_term, rfs_date, network_req, intended_use, kyc_status,
                 stage, vetting_status, nda_status, commission_pct, blockers, next_action, next_followup_date,
                 summary, raw_notes, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 side,
@@ -281,6 +283,7 @@ def add_deal(data: dict[str, Any], initial_timeline_note: str = "") -> int:
                 data.get("company", ""),
                 data.get("email_or_contact", ""),
                 data.get("channel", "email"),
+                data.get("owner", "Umer") or "Umer",
                 data.get("deal_type", "GPUaaS"),
                 data.get("gpu_model", ""),
                 data.get("quantity", ""),
@@ -318,7 +321,7 @@ def add_deal(data: dict[str, Any], initial_timeline_note: str = "") -> int:
 
 def update_deal(deal_id: int, updates: dict[str, Any], timeline_note: str = "") -> None:
     allowed = {
-        "side", "contact_name", "company", "email_or_contact", "channel", "deal_type",
+        "side", "contact_name", "company", "email_or_contact", "channel", "owner", "deal_type",
         "gpu_model", "quantity", "price_info", "region", "timeline",
         "country_reg", "preferred_sites", "contract_term", "rfs_date", "network_req", "intended_use", "kyc_status",
         "stage", "vetting_status", "nda_status", "commission_pct", "blockers", "next_action", "next_followup_date",
