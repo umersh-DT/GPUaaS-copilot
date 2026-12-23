@@ -109,6 +109,7 @@ def init_db() -> None:
                 commission_pct TEXT DEFAULT '',
                 blockers TEXT DEFAULT '',
                 next_action TEXT DEFAULT '',
+                next_followup_date TEXT DEFAULT '',
                 summary TEXT DEFAULT '',
                 raw_notes TEXT DEFAULT '',
                 created_at TEXT NOT NULL,
@@ -168,6 +169,7 @@ def init_db() -> None:
             ("commission_pct", "TEXT DEFAULT ''"),
             ("blockers", "TEXT DEFAULT ''"),
             ("next_action", "TEXT DEFAULT ''"),
+            ("next_followup_date", "TEXT DEFAULT ''"),
             ("country_reg", "TEXT DEFAULT ''"),
             ("preferred_sites", "TEXT DEFAULT ''"),
             ("contract_term", "TEXT DEFAULT ''"),
@@ -269,9 +271,9 @@ def add_deal(data: dict[str, Any], initial_timeline_note: str = "") -> int:
                 side, contact_name, company, email_or_contact, channel, deal_type,
                 gpu_model, quantity, price_info, region, timeline,
                 country_reg, preferred_sites, contract_term, rfs_date, network_req, intended_use, kyc_status,
-                stage, vetting_status, nda_status, commission_pct, blockers, next_action,
+                stage, vetting_status, nda_status, commission_pct, blockers, next_action, next_followup_date,
                 summary, raw_notes, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 side,
@@ -298,6 +300,7 @@ def add_deal(data: dict[str, Any], initial_timeline_note: str = "") -> int:
                 data.get("commission_pct", ""),
                 data.get("blockers", ""),
                 data.get("next_action", ""),
+                data.get("next_followup_date", ""),
                 data.get("summary", ""),
                 data.get("raw_notes", ""),
                 now,
@@ -318,7 +321,7 @@ def update_deal(deal_id: int, updates: dict[str, Any], timeline_note: str = "") 
         "side", "contact_name", "company", "email_or_contact", "channel", "deal_type",
         "gpu_model", "quantity", "price_info", "region", "timeline",
         "country_reg", "preferred_sites", "contract_term", "rfs_date", "network_req", "intended_use", "kyc_status",
-        "stage", "vetting_status", "nda_status", "commission_pct", "blockers", "next_action",
+        "stage", "vetting_status", "nda_status", "commission_pct", "blockers", "next_action", "next_followup_date",
         "summary", "raw_notes",
     }
     filtered = {k: v for k, v in updates.items() if k in allowed and v is not None}
