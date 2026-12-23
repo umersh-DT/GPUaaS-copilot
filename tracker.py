@@ -5,6 +5,8 @@ from datetime import date, datetime
 import pandas as pd
 import streamlit as st
 
+from core.agent import sync_webmail_to_tracker
+from core.config import load_config
 from core.db import (
     DEAL_STAGES,
     KYC_STATUSES,
@@ -26,17 +28,31 @@ st.set_page_config(
 )
 
 init_db()
+config = load_config()
 
 # ================= HEADER =================
-h1, h2, h3 = st.columns([3.5, 1.3, 1.2])
+h1, h2, h3, h4 = st.columns([2.8, 1.7, 1.1, 1.1])
 with h1:
-    st.title("📊 GPUaaS Client & Follow-Up Tracker")
+    st.title("📊 GPUaaS Client Tracker")
 with h2:
     st.write("")
-    if st.button("🔄 Refresh Excel File", use_container_width=True):
-        path = export_to_excel()
-        st.toast(f"Synced to {path.name}!")
+    if st.button("📧 Sync Webmail & Update Excel", type="primary", use_container_width=True):
+        with st.spinner("Reading umer@hive-hash.com & updating clients..."):
+            res = sync_webmail_to_tracker(config, limit=20)
+            if not res["ok"]:
+                st.error(res["error"])
+            else:
+                st.session_state["last_mail_sync"] = res
+                st.rerun()
 with h3:
+    st.write("")
+    if st.button("🔄 Refresh Excel", use_container_width=True):
+        try:
+            path = export_to_excel()
+            st.toast(f"Synced to {path.name}!")
+        except PermissionError:
+            st.warning("Close GPUaaS_Client_Tracker.xlsx in Excel first so I can overwrite it.")
+with h4:
     st.write("")
     if not DEFAULT_EXCEL_PATH.exists():
         export_to_excel()
@@ -47,6 +63,10 @@ with h3:
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         use_container_width=True,
     )
+
+if st.session_state.get("last_mail_sync"):
+    ms = st.session_state["last_mail_sync"]
+    st.success(f"📧 Checked {ms['new_emails']} new email(s) · Updated {len(ms['applied'])} client(s):\n\n{ms['short_summary']}")
 
 # ================= LOAD DATA & KPIs =================
 deals = list_deals()

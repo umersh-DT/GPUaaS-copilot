@@ -23,8 +23,10 @@ from core.agent import (
     generate_weekly_linkedin_posts,
     ingest_whatsapp_update,
     review_document,
+    sync_webmail_to_tracker,
 )
 from core.config import load_config
+from core.excel_tracker import export_to_excel
 from core.db import (
     find_deals,
     get_missing_fields,
@@ -117,6 +119,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "Chat with me naturally anytime (I'll answer ONLY what you ask), or use quick commands:\n"
         "/gaps [name] — See ONLY missing info per client (e.g. /gaps sahal)\n"
         "/log <update> — 2-sec quick update from WhatsApp/calls\n"
+        "/syncmail — Pull latest hive-hash emails & auto-update Excel tracker\n"
         "/client <name> — Full dossier (e.g. /client sebastian)\n"
         "/report — Compact Deal-Desk Status Report\n"
         "/intake rental | purchase — Copy-ready Vetting Form\n"
@@ -226,11 +229,35 @@ async def cmd_log(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     cfg = load_config()
     try:
         res = await asyncio.to_thread(ingest_whatsapp_update, cfg, note_text, "Telegram /log")
-        lines = [f"✅ **Updated ({len(res['applied'])} dossier(s)):**", res["short_summary"]]
+        try:
+            await asyncio.to_thread(export_to_excel)
+        except PermissionError:
+            pass
+        lines = [f"✅ **Updated ({len(res['applied'])} dossier(s)) & synced Excel:**", res["short_summary"]]
         for item in res["applied"]:
             if item["remaining_gaps"]:
                 lines.append(f"• Still missing for **{item['contact_name']}**: {', '.join(item['remaining_gaps'][:4])}")
         await _send_long(update, "\n".join(lines))
+    except Exception as exc:
+        await update.message.reply_text(f"❌ Error: {exc}")
+
+
+async def cmd_syncmail(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Pull latest hive-hash emails, add/update clients, and refresh Excel."""
+    if await _reject_if_unauthorized(update):
+        return
+    await update.message.reply_text("📧 Syncing umer@hive-hash.com & updating Excel tracker...")
+    cfg = load_config()
+    try:
+        res = await asyncio.to_thread(sync_webmail_to_tracker, cfg, 20, False)
+        if not res["ok"]:
+            await update.message.reply_text(f"❌ {res['error']}")
+            return
+        msg = (
+            f"✅ **Webmail Sync Done** ({res['new_emails']} new email(s), {len(res['applied'])} client(s) updated & Excel refreshed):\n"
+            f"{res['short_summary']}"
+        )
+        await _send_long(update, msg)
     except Exception as exc:
         await update.message.reply_text(f"❌ Error: {exc}")
 
@@ -500,6 +527,7 @@ def main() -> None:
     app.add_handler(CommandHandler(["start", "help"], cmd_start))
     app.add_handler(CommandHandler("gaps", cmd_gaps))
     app.add_handler(CommandHandler("log", cmd_log))
+    app.add_handler(CommandHandler("syncmail", cmd_syncmail))
     app.add_handler(CommandHandler("report", cmd_report))
     app.add_handler(CommandHandler("client", cmd_client))
     app.add_handler(CommandHandler("intake", cmd_intake))

@@ -581,3 +581,143 @@ Return ONLY valid JSON:
         "applied": applied,
         "short_summary": str(parsed.get("short_summary") or "").strip(),
     }
+
+
+def sync_webmail_to_tracker(config: AppConfig, limit: int = 15, rescan: bool = False) -> dict[str, Any]:
+    """
+    Pull latest emails from hive-hash IMAP (read-only), skip already-processed UIDs,
+    extract new clients or updates to existing clients via Gemini, update SQLite dossiers,
+    and refresh GPUaaS_Client_Tracker.xlsx automatically.
+    """
+    from core.db import get_conn
+    from core.excel_tracker import export_to_excel
+    from core.mail_client import fetch_imap_emails
+
+    fetched, err = fetch_imap_emails(config, limit=limit)
+    if err:
+        return {"ok": False, "error": err, "new_emails": 0, "applied": [], "short_summary": ""}
+
+    # Track processed email UIDs in sync_state table
+    with get_conn() as conn:
+        rows = conn.execute("SELECT source_key FROM sync_state WHERE source_key LIKE 'mail_uid:%'").fetchall()
+        seen_uids = {r["source_key"].split(":", 1)[1] for r in rows}
+
+    to_process = fetched if rescan else [e for e in fetched if str(e["uid"]) not in seen_uids]
+    if not to_process:
+        return {
+            "ok": True,
+            "error": None,
+            "new_emails": 0,
+            "applied": [],
+            "short_summary": "Inbox is already up to date — no new client emails since last sync.",
+        }
+
+    # Build compact email batch for Gemini
+    email_blocks = []
+    for e in to_process:
+        email_blocks.append(
+            f"--- EMAIL UID:{e['uid']} | Date: {e['date_str']} ---\n"
+            f"From: {e['sender']}\n"
+            f"Subject: {e['subject']}\n"
+            f"Body:\n{e['body'][:1800]}\n"
+        )
+    batch_text = "\n".join(email_blocks)
+
+    client = _get_client(config)
+    deals_context = format_deals_for_prompt()
+
+    system_prompt = f"""You are {config.user_name}'s GPUaaS Client Tracker sync engine ({config.company_name}).
+Read the incoming emails from `umer@hive-hash.com` and extract ONLY real business clients, prospects, brokers, or upstream GPU/colo partners.
+
+STRICT FILTERING RULES:
+- IGNORE spam, newsletters, automated SaaS receipts, Google/Microsoft alerts, LinkedIn automated digests, and internal emails from `umer@hive-hash.com` or `ali@hive-hash.com` (Ali / Muji is Umer's internal partner, NEVER add him as a client).
+- If an email is from an existing client/partner in the dossiers (e.g., Sahal Elmi, Matthew, Chris Glatfelter, Sebastian Zabala, Roy, Pete), match their exact `contact_name` and extract ONLY new/updated details.
+- If an email is from a NEW real client/broker/supplier inquiring about GPUaaS, GPU hardware, or colocation, create a new entry with `vetting_status` = "Unvetted / New Inquiry" (or "Partially Vetted" if they already provided some specs) and a sensible `next_followup_date` (YYYY-MM-DD, e.g. today or tomorrow).
+- Leave unchanged or unknown fields as empty string "".
+
+Return ONLY valid JSON:
+{{
+  "updates": [
+    {{
+      "contact_name": "Full name",
+      "company": "Company name",
+      "email_or_contact": "email address",
+      "side": "downstream" | "upstream",
+      "deal_type": "GPUaaS" | "Hardware" | "Both",
+      "gpu_model": "",
+      "quantity": "",
+      "price_info": "",
+      "region": "",
+      "preferred_sites": "",
+      "contract_term": "",
+      "rfs_date": "",
+      "network_req": "",
+      "intended_use": "",
+      "country_reg": "",
+      "nda_status": "",
+      "kyc_status": "",
+      "vetting_status": "",
+      "stage": "",
+      "blockers": "",
+      "next_action": "1 crisp next step",
+      "next_followup_date": "YYYY-MM-DD or empty",
+      "summary": "1-2 sentence summary",
+      "timeline_note": "1 short line describing what this email said"
+    }}
+  ],
+  "short_summary": "2-4 short bullet lines summarizing which clients were added or updated (or 'No new client emails found.')"
+}}
+"""
+
+    prompt = f"""=== EXISTING CLIENT DOSSIERS ===
+{deals_context}
+
+=== NEW WEBMAIL EMAILS ===
+{batch_text[:45000]}
+"""
+
+    response = client.models.generate_content(
+        model=config.gemini_model,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            temperature=0.2,
+            response_mime_type="application/json",
+        ),
+    )
+
+    parsed = json.loads(_strip_json_fences(response.text or "{}"))
+    applied: list[dict[str, Any]] = []
+    for u in parsed.get("updates") or []:
+        name = str(u.get("contact_name", "")).strip()
+        if not name or name.lower() in ("umer", "umer shaukat", "ali", "muji", "muhammad mujahid ali shah"):
+            continue
+        note = str(u.get("timeline_note") or "").strip() or "Synced from hive-hash webmail"
+        proposal = {k: v for k, v in u.items() if k != "timeline_note" and isinstance(v, str) and v.strip()}
+        proposal.setdefault("channel", "email")
+        deal_id, created = upsert_client_dossier(proposal, timeline_note=f"[Email Sync] {note}")
+        applied.append({"deal_id": deal_id, "contact_name": name, "created": created, "note": note})
+
+    # Mark these UIDs as scanned so we never duplicate work
+    from datetime import datetime
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    with get_conn() as conn:
+        for e in to_process:
+            conn.execute(
+                "INSERT OR REPLACE INTO sync_state (source_key, last_line_count, updated_at) VALUES (?, 1, ?)",
+                (f"mail_uid:{e['uid']}", now),
+            )
+
+    # Automatically refresh Excel file
+    try:
+        export_to_excel()
+    except PermissionError:
+        pass  # File may be open in Microsoft Excel; DB is already updated
+
+    return {
+        "ok": True,
+        "error": None,
+        "new_emails": len(to_process),
+        "applied": applied,
+        "short_summary": str(parsed.get("short_summary") or "").strip(),
+    }
