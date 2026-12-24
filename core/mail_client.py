@@ -33,6 +33,16 @@ def fetch_imap_emails(config: AppConfig, limit: int = 15) -> tuple[list[dict[str
                 if msg.from_values and msg.from_values.name:
                     sender_str = f"{msg.from_values.name} <{msg.from_values.email}>"
 
+                to_str = ", ".join(msg.to or [])
+                cc_str = ", ".join(msg.cc or [])
+                header_prefix = ""
+                if to_str:
+                    header_prefix += f"To: {to_str}\n"
+                if cc_str:
+                    header_prefix += f"CC: {cc_str}\n"
+                if header_prefix:
+                    body = f"{header_prefix}\n{body}"
+
                 fetched.append(
                     {
                         "uid": str(msg.uid),

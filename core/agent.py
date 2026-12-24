@@ -546,15 +546,24 @@ Return ONLY valid JSON:
 {raw_text[:45000]}
 """
 
-    response = client.models.generate_content(
-        model=config.gemini_model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            temperature=0.2,
-            response_mime_type="application/json",
-        ),
-    )
+    response = None
+    last_err = None
+    for model_name in [config.gemini_model, "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"]:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    temperature=0.2,
+                    response_mime_type="application/json",
+                ),
+            )
+            break
+        except Exception as exc:
+            last_err = exc
+    if response is None:
+        return {"ok": False, "error": f"Gemini temporarily unavailable: {last_err}", "new_emails": 0, "applied": [], "short_summary": ""}
 
     parsed = json.loads(_strip_json_fences(response.text or "{}"))
     applied: list[dict[str, Any]] = []
@@ -627,21 +636,30 @@ def sync_webmail_to_tracker(config: AppConfig, limit: int = 15, rescan: bool = F
     deals_context = format_deals_for_prompt()
 
     system_prompt = f"""You are {config.user_name}'s GPUaaS Client Tracker sync engine ({config.company_name}).
-Read the incoming emails from `umer@hive-hash.com` and extract ONLY real business clients, prospects, brokers, or upstream GPU/colo partners.
+Read the incoming emails from `umer@hive-hash.com` (including To/CC headers at the top of each body) and extract ONLY real external business clients, prospects, brokers, or upstream GPU/colo partners.
 
-STRICT FILTERING RULES:
-- IGNORE spam, newsletters, automated SaaS receipts, Google/Microsoft alerts, LinkedIn automated digests, and internal emails from `umer@hive-hash.com` or `ali@hive-hash.com` (Ali / Muji is Umer's internal partner, NEVER add him as a client).
-- If an email is from an existing client/partner in the dossiers (e.g., Sahal Elmi, Matthew, Chris Glatfelter, Sebastian Zabala, Roy, Pete), match their exact `contact_name` and extract ONLY new/updated details.
-- If an email is from a NEW real client/broker/supplier inquiring about GPUaaS, GPU hardware, or colocation, create a new entry with `vetting_status` = "Unvetted / New Inquiry" (or "Partially Vetted" if they already provided some specs) and a sensible `next_followup_date` (YYYY-MM-DD, e.g. today or tomorrow).
+STRICT OWNERSHIP & FILTERING RULES:
+- IGNORE spam, newsletters, automated SaaS receipts, Google/Microsoft/LinkedIn automated digests, and purely internal 1-on-1 emails ONLY between `umer@hive-hash.com` and `ali@hive-hash.com` with no external client.
+- NEVER add `Umer Shaukat` (`umer@hive-hash.com`) or `Ali / Muji / Muhammad Mujahid Ali Shah` (`ali@hive-hash.com`) as a client!
+- **HOW TO IDENTIFY ALI'S CLIENTS (`"owner": "Ali"`):**
+  - If `umer@hive-hash.com` is in **CC** and `ali@hive-hash.com` is in **To** or **From** (i.e., Ali is leading the thread / replying directly to the external client, especially on hardware sales), extract the **EXTERNAL client** from To/From/CC/thread and set **`"owner": "Ali"`**!
+  - Otherwise, if Umer is the main handler, set **`"owner": "Umer"`**.
+- **STRICT `deal_type` RULE:**
+  - Use **`"GPUaaS"`** for GPU rentals, cluster leases, and colocation.
+  - Use **`"Hardware"`** for GPU server/card purchases & hardware sales.
+  - Only use `"Both"` if the client explicitly asked for BOTH renting and buying hardware in the same thread (do NOT default to `"Both"`).
+- If an email is from an existing client/partner in the dossiers, match their exact `contact_name` and extract ONLY new/updated details.
+- For NEW clients, set `vetting_status` = "Unvetted / New Inquiry" (or "Partially Vetted" if they shared specs) and a sensible `next_followup_date` (YYYY-MM-DD).
 - Leave unchanged or unknown fields as empty string "".
 
 Return ONLY valid JSON:
 {{
   "updates": [
     {{
-      "contact_name": "Full name",
+      "contact_name": "External client full name",
       "company": "Company name",
-      "email_or_contact": "email address",
+      "email_or_contact": "External client email address",
+      "owner": "Umer" | "Ali",
       "side": "downstream" | "upstream",
       "deal_type": "GPUaaS" | "Hardware" | "Both",
       "gpu_model": "",
@@ -665,7 +683,7 @@ Return ONLY valid JSON:
       "timeline_note": "1 short line describing what this email said"
     }}
   ],
-  "short_summary": "2-4 short bullet lines summarizing which clients were added or updated (or 'No new client emails found.')"
+  "short_summary": "2-4 short bullet lines summarizing which clients were added or updated (clearly noting Ali's clients vs Umer's clients)."
 }}
 """
 
@@ -676,15 +694,24 @@ Return ONLY valid JSON:
 {batch_text[:45000]}
 """
 
-    response = client.models.generate_content(
-        model=config.gemini_model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            temperature=0.2,
-            response_mime_type="application/json",
-        ),
-    )
+    response = None
+    last_err = None
+    for model_name in [config.gemini_model, "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"]:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    temperature=0.2,
+                    response_mime_type="application/json",
+                ),
+            )
+            break
+        except Exception as exc:
+            last_err = exc
+    if response is None:
+        return {"ok": False, "error": f"Gemini temporarily unavailable: {last_err}", "new_emails": 0, "applied": [], "short_summary": ""}
 
     parsed = json.loads(_strip_json_fences(response.text or "{}"))
     applied: list[dict[str, Any]] = []

@@ -38,7 +38,7 @@ with h2:
     st.write("")
     if st.button("📧 Sync Webmail & Update Excel", type="primary", use_container_width=True):
         with st.spinner("Reading umer@hive-hash.com & updating clients..."):
-            res = sync_webmail_to_tracker(config, limit=20)
+            res = sync_webmail_to_tracker(config, limit=40)
             if not res["ok"]:
                 st.error(res["error"])
             else:
